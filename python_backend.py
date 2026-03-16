@@ -68,13 +68,15 @@ CHUNK_SIZE = SAMPLE_RATE * 2 * CHUNK_DURATION  # 2 bytes per sample
 VOLUME_SCALE = 3.0
 THRESHOLD = 1000
 LAST_SECOND_SIZE = SAMPLE_RATE 
-NUM_WORKERS = 4
+NUM_ASR_WORKERS = 4
+NUM_TRANSLATION_WORKERS = 2
+NUM_TTS_WORKERS = 2
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-audio_queue = asyncio.Queue()
-models_lock = asyncio.Lock()
-models = {}
+asr_queue = asyncio.Queue()
+translation_queue = asyncio.Queue()
+tts_queue = asyncio.Queue()
 
 ASR_URL = "https://micah-breeziest-hardily.ngrok-free.dev/transcribe"
 ENGLISH_ASR_URL = "https://bubbleless-nonfactually-maritza.ngrok-free.dev/predictions/whisper_asr"
@@ -92,8 +94,8 @@ else:
 
 def translate_via_api(text: str, source: str, target: str) -> str:
     """
-    Translate text using external API (http://164.52.222.33:8500/translate/batch).
-    Supports hi->ta and en->ta only.
+    Translate text using external API (http://164.52.222.33:8500/translate/batch) IndicTrans2.
+    Supports hi->ta, en->ta, and hi->ml.
     """
     logging.info(
         f"Translation Request | source={source} | target={target} | "
@@ -102,9 +104,10 @@ def translate_via_api(text: str, source: str, target: str) -> str:
     if source == target:
         logging.info("Translation Skipped | source==target")
         return text
-    if source not in ("hi", "en") or target != "ta":
+    supported = {("hi", "ta"), ("en", "ta"), ("hi", "ma")}
+    if (source, target) not in supported:
         logging.warning(
-            f"Translation Skipped | API supports hi->ta and en->ta only, got {source}->{target}"
+            f"Translation Skipped | unsupported pair {source}->{target}"
         )
         return ""
 
@@ -230,246 +233,273 @@ def transcribe_model(filename, language):
         logging.warning(f"ASR Skipped | unsupported language={language}")
         return ""
 
-async def process_audio():
-    logging.info("process_audio: worker started")
+async def _safe_ws_send(websocket, data: dict):
+    """Send JSON over WebSocket, silently handling disconnects."""
+    try:
+        if websocket.client_state.name != "CONNECTED":
+            return False
+        await websocket.send_text(json.dumps(data, ensure_ascii=False))
+        return True
+    except (WebSocketDisconnect, RuntimeError, Exception):
+        return False
+
+
+async def asr_worker():
+    """Pipeline Stage 1: Audio preprocessing + ASR transcription.
+    Sends transcription immediately, then forwards to translation_queue."""
+    logging.info("asr_worker: started")
     while True:
-        chunk_data, client_address, di, websocket, timestamp, client_sample_rate = await audio_queue.get()
-        logging.info(f"process_audio: chunk received client={client_address} samples={len(chunk_data)} sampleRate={client_sample_rate}")
+        chunk_id, chunk_data, client_address, source_lang, target_lang, websocket, timestamp, client_sample_rate, asr_enqueue_time = await asr_queue.get()
+        asr_dequeue_time = time.time()
+        asr_queue_wait = asr_dequeue_time - asr_enqueue_time
+        chunk_filename = None
 
-        pipeline_start_time = time.time()
-        
-        # Check if WebSocket is still connected before processing
         try:
-            # Verify connection is still alive by checking client state
             if websocket.client_state.name != "CONNECTED":
-                logging.warning(
-                    f"Skipping processing for {client_address}: "
-                    f"WebSocket state is {websocket.client_state.name}"
-                )
-                audio_queue.task_done()
+                logging.warning(f"asr_worker: skipping {chunk_id[:8]}, WebSocket disconnected")
                 continue
-        except Exception as state_check_error:
-            logging.warning(f"Could not verify WebSocket state: {state_check_error}")
-        
-        try:
-            required_transcriptions = list(di["transcription"].keys())
-            logging.info(f"process_audio: required_transcriptions={required_transcriptions}")
+        except Exception:
+            pass
 
-            # Resample chunk data to TARGET_SAMPLE_RATE (16000 Hz) before saving
+        try:
+            preprocess_start = time.time()
             num_samples = int(len(chunk_data) * TARGET_SAMPLE_RATE / client_sample_rate)
             resampled_chunk = resample(chunk_data, num_samples).astype(np.int16)
-            
-            chunk_filename = os.path.join(SAVE_DIR, f"{client_address}_{datetime.now().strftime('%Y%m%d%H%M%S')}.wav")
-            sf.write(chunk_filename, resampled_chunk, TARGET_SAMPLE_RATE, format="WAV")
-            
-            # Apply volume scaling to the resampled data
-            resampled_chunk = (resampled_chunk * VOLUME_SCALE).clip(min=-32768, max=32767).astype(np.int16)
-            
-            THRESHOLD_DB = -55 
 
-            # Analyze last second for silence - no need to resample again
+            chunk_filename = os.path.join(
+                SAVE_DIR,
+                f"{client_address}_{datetime.now().strftime('%Y%m%d%H%M%S')}_{chunk_id[:8]}.wav",
+            )
+            sf.write(chunk_filename, resampled_chunk, TARGET_SAMPLE_RATE, format="WAV")
+
+            resampled_chunk = (resampled_chunk * VOLUME_SCALE).clip(min=-32768, max=32767).astype(np.int16)
+
+            THRESHOLD_DB = -55
             last_second = resampled_chunk[-TARGET_SAMPLE_RATE:] if len(resampled_chunk) >= TARGET_SAMPLE_RATE else resampled_chunk
             squared = np.mean(last_second.astype(np.float32) ** 2)
             rms = np.sqrt(squared) if squared > 0 else 0
             dB = 20 * np.log10(rms / 32768) if rms > 0 else -np.inf
-            
+
             if dB < THRESHOLD_DB:
-                logging.info(f"Audio below threshold ({dB:.1f} dBFS), skipping chunk.")
-                os.remove(chunk_filename)
+                logging.info(f"asr_worker: {chunk_id[:8]} below threshold ({dB:.1f} dBFS), skipping")
+                if chunk_filename and os.path.exists(chunk_filename):
+                    os.remove(chunk_filename)
                 continue
 
-            
-            # No need to resample again, just use the already resampled file
             wav = read_audio(chunk_filename)
-            speech_timestamps = get_speech_timestamps(
-            wav,
-            model,
-            return_seconds=True,
-            )
-            logging.info(f"Speech timestamps: {speech_timestamps}")
-            
+            speech_timestamps = get_speech_timestamps(wav, model, return_seconds=True)
+            logging.info(f"asr_worker: {chunk_id[:8]} speech_timestamps={speech_timestamps}")
+
             if len(speech_timestamps) == 0:
-                logging.info("No speech detected in chunk, skipping.")
-                os.remove(chunk_filename)
+                logging.info(f"asr_worker: {chunk_id[:8]} no speech detected, skipping")
+                if chunk_filename and os.path.exists(chunk_filename):
+                    os.remove(chunk_filename)
                 continue
 
-            # Perform transcriptions
-            transcriptions = {}
-            with concurrent.futures.ThreadPoolExecutor() as executor:
-                futures = {
-                    lang: executor.submit(transcribe_model, chunk_filename, lang)
-                    for lang in required_transcriptions
-                }
-                transcriptions = {lang: future.result() for lang, future in futures.items()}
+            preprocess_time = time.time() - preprocess_start
 
-            logging.info(f"process_audio: transcriptions={transcriptions}")
-            di["transcription"] = transcriptions
+            asr_api_start = time.time()
+            loop = asyncio.get_event_loop()
+            source_text = await loop.run_in_executor(
+                None,
+                lambda fn=chunk_filename, lang=source_lang: transcribe_model(fn, lang),
+            )
+            source_text = (source_text or "").strip()
+            asr_api_time = time.time() - asr_api_start
 
-            # ========== FULL PIPELINE: ASR → Translation → TTS ==========
-            
-            source_lang = None
-            source_text = ""
-            for lang in required_transcriptions:
-                if transcriptions.get(lang) and transcriptions[lang].strip():
-                    source_lang = lang
-                    source_text = transcriptions[lang]
-                    break
-            
-            tamil_translation = ""
-            tts_audio_base64 = ""
-            
-            # Step 1: Translate source language to Tamil using external API
-            if source_lang and source_text:
-                try:
-                    loop = asyncio.get_event_loop()
-                    tamil_translation = await loop.run_in_executor(
-                        None,
-                        lambda t=source_text, s=source_lang: translate_via_api(t, source=s, target='ta'),
-                    )
-                    
-                    if 'translation' not in di:
-                        di['translation'] = {}
-                    if source_lang not in di['translation']:
-                        di['translation'][source_lang] = {}
-                    di['translation'][source_lang]['ta'] = tamil_translation
-                    
-                    logging.info(f"Translation: [{source_lang}] {source_text} → [ta] {tamil_translation}")
-                    
-                except Exception as e:
-                    logging.error(f"Pipeline Translation Error | {source_lang}→ta | error={str(e)}", exc_info=True)
-                    di['translation'] = {source_lang: {'ta': ''}}
-            else:
-                default_lang = list(required_transcriptions)[0] if required_transcriptions else "hi"
-                logging.info(f"process_audio: no transcript for {default_lang}, skipping translation")
-                di['translation'] = {default_lang: {'ta': ''}}
-            
-            # Step 2: Generate TTS for Tamil translation
-            if tamil_translation:
-                try:
-                    TTS_URL = "https://bubble-sas-tobago-salt.trycloudflare.com/v1/tts"
-                    
-                    params = {"lang": "hi"}
-                    payload = {
-                        "ref_text": "",
-                        "gen_text": tamil_translation,
-                        "ref_audio_base64": REF_AUDIO_BASE64,
-                    }
-                    
-                    logging.info(
-                        f"TTS Request | lang=hi | text_len={len(tamil_translation)} | "
-                        f"text=\"{tamil_translation[:100]}\""
-                    )
-                    tts_start_time = time.time()
-                    
-                    loop = asyncio.get_event_loop()
-                    tts_response = await loop.run_in_executor(
-                        None,
-                        lambda: requests.post(TTS_URL, params=params, json=payload, timeout=30)
-                    )
-                    tts_duration = time.time() - tts_start_time
-                    
-                    if tts_response.status_code == 200:
-                        tts_audio_base64 = tts_response.json().get("audio_base64", "")
-                        di['tts_audio'] = tts_audio_base64
-                        logging.info(
-                            f"TTS Success | duration={tts_duration:.2f}s | "
-                            f"audio_base64_len={len(tts_audio_base64)}"
-                        )
-                    else:
-                        logging.warning(
-                            f"TTS Failed | status={tts_response.status_code} | "
-                            f"duration={tts_duration:.2f}s | response={tts_response.text[:200]}"
-                        )
-                        di['tts_audio'] = ""
-                        
-                except Exception as e:
-                    logging.error(f"TTS Error | error={str(e)}", exc_info=True)
-                    di['tts_audio'] = ""
-            else:
-                logging.info("TTS Skipped | no Tamil translation available")
-                di['tts_audio'] = ""
-            
-            # ==========================================
+            if chunk_filename and os.path.exists(chunk_filename):
+                os.remove(chunk_filename)
+                chunk_filename = None
 
-            # Calculate metrics
             chunk_duration_sec = len(chunk_data) / client_sample_rate
-            processing_time = time.time() - pipeline_start_time
+            total_asr_stage = time.time() - asr_dequeue_time
 
-            _src = source_lang or (list(required_transcriptions)[0] if required_transcriptions else "hi")
-            response_data = {
-                "client_address": client_address,
+            logging.info(
+                f"asr_worker: {chunk_id[:8]} done in {total_asr_stage:.2f}s "
+                f"(queue={asr_queue_wait:.2f}s preprocess={preprocess_time:.2f}s asr={asr_api_time:.2f}s) | "
+                f"transcript=\"{source_text[:100]}\""
+            )
+
+            await _safe_ws_send(websocket, {
+                "chunk_id": chunk_id,
+                "stage": "asr",
                 "data": {
-                    "transcription": transcriptions,
-                    "translation": di.get('translation', {}),
-                    "tts_audio": di.get('tts_audio', ''),
-                    "source_lang": _src,
+                    "transcription": source_text,
+                    "source_lang": source_lang,
                     "date": str(datetime.now().strftime("%Y-%m-%d")),
                     "time": str(datetime.now().strftime("%H:%M:%S")),
                     "chunk_duration": round(chunk_duration_sec, 2),
-                    "processing_time": round(processing_time, 2),
+                    "asr_time": round(asr_api_time, 2),
+                    "asr_queue_wait": round(asr_queue_wait, 2),
+                    "preprocessing_time": round(preprocess_time, 2),
                 },
-            }
-            
-            logging.info(
-                f"Pipeline Complete | client={client_address} | source={_src} | "
-                f"chunk_duration={chunk_duration_sec:.2f}s | processing_time={processing_time:.2f}s | "
-                f"transcription=\"{transcriptions.get(_src, '')[:100]}\" | "
-                f"translation_ta=\"{di.get('translation', {}).get(_src, {}).get('ta', '')[:100]}\" | "
-                f"tts_audio_len={len(di.get('tts_audio', ''))}"
-            )
-            
-            # Check if WebSocket is still connected before sending
-            try:
-                await websocket.send_text(json.dumps(response_data, ensure_ascii=False))
-            except (WebSocketDisconnect, RuntimeError, Exception) as send_error:
-                logging.warning(
-                    f"Failed to send response to {client_address}: {send_error}. "
-                    f"Client may have disconnected during processing."
-                )
-                # Don't re-raise, just log and continue cleanup
+            })
 
-            os.remove(chunk_filename)
+            if source_text:
+                timing = {
+                    'pipeline_start': asr_enqueue_time,
+                    'asr_queue_wait': asr_queue_wait,
+                    'preprocessing': preprocess_time,
+                    'asr': asr_api_time,
+                    'translation_enqueue': time.time(),
+                }
+                await translation_queue.put((
+                    chunk_id, source_text, source_lang, target_lang, client_address,
+                    websocket, chunk_duration_sec, timing,
+                ))
 
         except Exception as e:
-            logging.error(f"process_audio: Error processing audio: {e}", exc_info=True)
-            
-            # Try to send error notification if connection still alive
-            try:
-                error_response = {
-                    "status": "error",
-                    "message": "Processing failed",
-                    "data": {
-                        "transcription": {},
-                        "translation": {},
-                        "tts_audio": "",
-                        "date": str(datetime.now().strftime("%Y-%m-%d")),
-                        "time": str(datetime.now().strftime("%H:%M:%S")),
-                    }
-                }
-                await websocket.send_text(json.dumps(error_response, ensure_ascii=False))
-            except:
-                pass  # Client already disconnected, ignore
+            logging.error(f"asr_worker: error {chunk_id[:8]}: {e}", exc_info=True)
         finally:
-            if os.path.exists(chunk_filename):
+            if chunk_filename and os.path.exists(chunk_filename):
                 try:
                     os.remove(chunk_filename)
-                except:
+                except Exception:
                     pass
-            audio_queue.task_done()
-            
-@app.on_event("startup")
-async def startup_event():
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[logging.FileHandler('transcription.log'), logging.StreamHandler()]
-    )
-    for i in range(NUM_WORKERS):
-        asyncio.create_task(process_audio())
-    logging.info(f"startup: {NUM_WORKERS} audio processing workers started, application ready")
+            asr_queue.task_done()
 
-async def _handle_websocket(websocket: WebSocket, source_lang: str = "hi"):
-    """Shared WebSocket handler for any source language → Tamil pipeline."""
+
+async def translation_worker():
+    """Pipeline Stage 2: Translation (source → target).
+    Sends translation immediately, then forwards to tts_queue."""
+    logging.info("translation_worker: started")
+    while True:
+        chunk_id, source_text, source_lang, target_lang, client_address, websocket, chunk_duration_sec, timing = await translation_queue.get()
+        timing['translation_queue_wait'] = time.time() - timing['translation_enqueue']
+
+        try:
+            if websocket.client_state.name != "CONNECTED":
+                logging.warning(f"translation_worker: skipping {chunk_id[:8]}, WebSocket disconnected")
+                continue
+        except Exception:
+            pass
+
+        try:
+            trans_start = time.time()
+            loop = asyncio.get_event_loop()
+            translated_text = await loop.run_in_executor(
+                None,
+                lambda t=source_text, s=source_lang, tgt=target_lang: translate_via_api(t, source=s, target=tgt),
+            )
+            translated_text = (translated_text or "").strip()
+            trans_duration = time.time() - trans_start
+
+            logging.info(
+                f"translation_worker: {chunk_id[:8]} [{source_lang}]→[{target_lang}] "
+                f"in {trans_duration:.2f}s | \"{translated_text[:100]}\""
+            )
+
+            await _safe_ws_send(websocket, {
+                "chunk_id": chunk_id,
+                "stage": "translation",
+                "data": {
+                    "translation": translated_text,
+                    "source_lang": source_lang,
+                    "target_lang": target_lang,
+                    "translation_time": round(trans_duration, 2),
+                    "translation_queue_wait": round(timing['translation_queue_wait'], 2),
+                },
+            })
+
+            if translated_text:
+                timing['translation'] = trans_duration
+                timing['tts_enqueue'] = time.time()
+                await tts_queue.put((
+                    chunk_id, translated_text, source_lang, target_lang, client_address,
+                    websocket, chunk_duration_sec, timing,
+                ))
+
+        except Exception as e:
+            logging.error(f"translation_worker: error {chunk_id[:8]}: {e}", exc_info=True)
+        finally:
+            translation_queue.task_done()
+
+
+async def tts_worker():
+    """Pipeline Stage 3: Text-to-Speech generation.
+    Sends TTS audio + final timing metrics."""
+    logging.info("tts_worker: started")
+    while True:
+        chunk_id, translated_text, source_lang, target_lang, client_address, websocket, chunk_duration_sec, timing = await tts_queue.get()
+        timing['tts_queue_wait'] = time.time() - timing['tts_enqueue']
+
+        try:
+            if websocket.client_state.name != "CONNECTED":
+                logging.warning(f"tts_worker: skipping {chunk_id[:8]}, WebSocket disconnected")
+                continue
+        except Exception:
+            pass
+
+        try:
+            TTS_URL = "https://bubble-sas-tobago-salt.trycloudflare.com/v1/tts"
+            params = {"lang": "hi"}
+            payload = {
+                "ref_text": "",
+                "gen_text": translated_text,
+                "ref_audio_base64": REF_AUDIO_BASE64,
+            }
+
+            tts_start = time.time()
+            loop = asyncio.get_event_loop()
+            tts_response = await loop.run_in_executor(
+                None,
+                lambda: requests.post(TTS_URL, params=params, json=payload, timeout=30),
+            )
+            tts_duration = time.time() - tts_start
+
+            tts_audio_base64 = ""
+            if tts_response.status_code == 200:
+                tts_audio_base64 = tts_response.json().get("audio_base64", "")
+                logging.info(
+                    f"tts_worker: {chunk_id[:8]} success in {tts_duration:.2f}s | "
+                    f"audio_len={len(tts_audio_base64)}"
+                )
+            else:
+                logging.warning(
+                    f"tts_worker: {chunk_id[:8]} failed status={tts_response.status_code} | "
+                    f"response={tts_response.text[:200]}"
+                )
+
+            timing['tts'] = tts_duration
+            timing['total'] = time.time() - timing['pipeline_start']
+
+            logging.info(
+                f"Pipeline Complete | {chunk_id[:8]} | client={client_address} | "
+                f"total={timing['total']:.2f}s | "
+                f"q_asr={timing['asr_queue_wait']:.2f}s pre={timing['preprocessing']:.2f}s "
+                f"asr={timing['asr']:.2f}s q_trans={timing['translation_queue_wait']:.2f}s "
+                f"trans={timing['translation']:.2f}s q_tts={timing['tts_queue_wait']:.2f}s "
+                f"tts={timing['tts']:.2f}s"
+            )
+
+            await _safe_ws_send(websocket, {
+                "chunk_id": chunk_id,
+                "stage": "tts",
+                "data": {
+                    "tts_audio": tts_audio_base64,
+                    "tts_time": round(tts_duration, 2),
+                    "processing_time": round(timing['total'], 2),
+                    "timing_breakdown": {
+                        "asr_queue_wait": round(timing['asr_queue_wait'], 3),
+                        "preprocessing": round(timing['preprocessing'], 3),
+                        "asr": round(timing['asr'], 3),
+                        "translation_queue_wait": round(timing['translation_queue_wait'], 3),
+                        "translation": round(timing['translation'], 3),
+                        "tts_queue_wait": round(timing['tts_queue_wait'], 3),
+                        "tts": round(timing['tts'], 3),
+                        "total": round(timing['total'], 3),
+                    },
+                },
+            })
+
+        except Exception as e:
+            logging.error(f"tts_worker: error {chunk_id[:8]}: {e}", exc_info=True)
+        finally:
+            tts_queue.task_done()
+            
+
+async def _handle_websocket(websocket: WebSocket, source_lang: str = "hi", target_lang: str = "ta"):
+    """Shared WebSocket handler for any source→target language pipeline."""
     await websocket.accept()
     logging.info(f"websocket [{source_lang}]: client connected {websocket.client}")
     chunk_data = bytearray()
@@ -541,13 +571,9 @@ async def _handle_websocket(websocket: WebSocket, source_lang: str = "hi"):
                         current_chunk = np.concatenate([last_second_audio, current_chunk])
                     last_second_audio = current_chunk[-last_second_size // 2:]
                     if len(current_chunk) > min_chunk_samples:
-                        chunk_di = {
-                            "transcription": {source_lang: ""},
-                            "translation": {source_lang: {"ta": ""}},
-                            "tts_audio": ""
-                        }
-                        logging.info(f"websocket: queuing chunk (silence) {len(current_chunk)} samples")
-                        await audio_queue.put((current_chunk, client_address, chunk_di, websocket, timestamp, client_sample_rate))
+                        chunk_id = str(uuid.uuid4())
+                        logging.info(f"websocket: queuing chunk (silence) {chunk_id[:8]} {len(current_chunk)} samples")
+                        await asr_queue.put((chunk_id, current_chunk, client_address, source_lang, target_lang, websocket, timestamp, client_sample_rate, time.time()))
                     else:
                         logging.info(f"Audio below threshold, skipping chunk.")
                     chunk_data = chunk_data[-silence_window:]
@@ -558,13 +584,9 @@ async def _handle_websocket(websocket: WebSocket, source_lang: str = "hi"):
                 if last_second_audio is not None:
                     current_chunk = np.concatenate([last_second_audio, current_chunk])
                 last_second_audio = current_chunk[-last_second_size // 2:]
-                chunk_di = {
-                    "transcription": {source_lang: ""},
-                    "translation": {source_lang: {"ta": ""}},
-                    "tts_audio": ""
-                }
-                logging.info(f"websocket: queuing chunk {len(current_chunk)} samples")
-                await audio_queue.put((current_chunk, client_address, chunk_di, websocket, timestamp, client_sample_rate))
+                chunk_id = str(uuid.uuid4())
+                logging.info(f"websocket: queuing chunk {chunk_id[:8]} {len(current_chunk)} samples")
+                await asr_queue.put((chunk_id, current_chunk, client_address, source_lang, target_lang, websocket, timestamp, client_sample_rate, time.time()))
                 chunk_data = chunk_data[chunk_size:]
                 continue
 
@@ -598,16 +620,40 @@ async def _handle_websocket(websocket: WebSocket, source_lang: str = "hi"):
         logging.info(f"Client {client_address} connection closed, resources cleaned up")
 
 
+@app.on_event("startup")
+async def startup_event():
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[logging.FileHandler('transcription.log'), logging.StreamHandler()]
+    )
+    for _ in range(NUM_ASR_WORKERS):
+        asyncio.create_task(asr_worker())
+    for _ in range(NUM_TRANSLATION_WORKERS):
+        asyncio.create_task(translation_worker())
+    for _ in range(NUM_TTS_WORKERS):
+        asyncio.create_task(tts_worker())
+    logging.info(
+        f"startup: pipeline workers started "
+        f"(ASR={NUM_ASR_WORKERS}, Translation={NUM_TRANSLATION_WORKERS}, TTS={NUM_TTS_WORKERS})"
+    )
+
 @app.websocket("/")
 async def websocket_endpoint_hi(websocket: WebSocket):
     """Hindi → Tamil pipeline (default)."""
-    await _handle_websocket(websocket, source_lang="hi")
+    await _handle_websocket(websocket, source_lang="hi", target_lang="ta")
 
 
 @app.websocket("/ws/en")
 async def websocket_endpoint_en(websocket: WebSocket):
     """English → Tamil pipeline."""
-    await _handle_websocket(websocket, source_lang="en")
+    await _handle_websocket(websocket, source_lang="en", target_lang="ta")
+
+
+@app.websocket("/ws/hi-ml")
+async def websocket_endpoint_hi_ml(websocket: WebSocket):
+    """Hindi → Malayalam pipeline."""
+    await _handle_websocket(websocket, source_lang="hi", target_lang="ma")
 
 
 @app.post("/translate")

@@ -3,14 +3,17 @@
 import React, { useEffect, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { signOut } from "next-auth/react";
-import {
-  FaMicrophone,
-  FaMicrophoneSlash,
-  FaFileUpload,
-  FaPlayCircle,
-} from "react-icons/fa";
 import { ToastContainer, toast } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
+import {
+  Mic,
+  MicOff,
+  Upload,
+  Play,
+  Download,
+  LogOut,
+  AudioLines,
+} from "lucide-react";
 import API_ENDPOINTS from "../config/api";
 
 interface LogEntry {
@@ -373,6 +376,7 @@ const Dashboard = () => {
       notify("Please select an audio file first.", "error");
       return;
     }
+    setActiveLogTab(inputLangRef.current);
     setStarted(true);
   };
 
@@ -402,6 +406,54 @@ const Dashboard = () => {
     setLogs((prev) => [logEntry, ...prev]);
   };
 
+  const downloadCSV = (lang: "hi" | "en") => {
+    const logsToExport = lang === "hi" ? hindiLogs : englishLogs;
+    if (logsToExport.length === 0) {
+      notify(`No ${LANG_LABELS[lang]} logs to export.`, "info");
+      return;
+    }
+
+    const headers = [
+      "#",
+      "Time",
+      "Date",
+      "Transcription",
+      "Translation (Tamil)",
+      "Audio Duration",
+      "Response Time",
+    ];
+
+    const rows = logsToExport.map((log, index) => [
+      logsToExport.length - index,
+      log.time,
+      log.date,
+      `"${(log.transcription || "").replace(/"/g, '""')}"`,
+      `"${(log.translation || "").replace(/"/g, '""')}"`,
+      log.chunkDuration,
+      log.processingTime,
+    ]);
+
+    const csvContent = [
+      headers.join(","),
+      ...rows.map((r) => r.join(",")),
+    ].join("\n");
+
+    const blob = new Blob(["\uFEFF" + csvContent], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${LANG_LABELS[lang]}_translation_logs_${new Date()
+      .toISOString()
+      .slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    notify(`${LANG_LABELS[lang]} logs exported.`, "success");
+  };
+
   useEffect(() => {
     if (started) {
       connectWebSocket();
@@ -418,260 +470,300 @@ const Dashboard = () => {
     !started && (inputMethod === "mic" || selectedFile !== null);
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="min-h-screen bg-gray-50 font-[family-name:var(--font-geist-sans)]">
       <ToastContainer />
 
       {/* Header */}
-      <header className="w-full h-[60px] border-b-2 border-gray-300 shadow-lg flex justify-between items-center px-6 bg-white">
-        <span className="text-lg font-bold text-gray-800">
-          Live Speech to Speech Translation Dashboard
-        </span>
-        <div className="flex items-center gap-3">
+      <header className="h-14 border-b border-gray-200 bg-white flex items-center justify-between px-3 sm:px-5">
+        <div className="flex items-center gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3">
+            <img
+              src="/pravartak-logo.png"
+              alt="Pravartak Logo"
+              className="h-6 sm:h-8 w-auto object-contain"
+            />
+            <img
+              src="/BharatGen-Logo.png"
+              alt="BharatGen Logo"
+              className="h-6 sm:h-8 w-auto object-contain"
+            />
+          </div>
+          <div className="h-6 w-px bg-gray-200 hidden sm:block" />
+          <span className="text-xs sm:text-[15px] font-semibold text-gray-900 tracking-tight hidden sm:inline">
+            S2S Translation
+          </span>
           {started && (
-            <span className="flex items-center gap-1.5 text-green-600 text-sm font-medium">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
+            <span className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 sm:px-2.5 py-0.5 rounded-md uppercase tracking-wide">
+              <span className="relative flex h-1.5 w-1.5">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-1.5 w-1.5 bg-emerald-500" />
               </span>
               Live
             </span>
           )}
-          <button
-            onClick={handleLogout}
-            className="p-2 rounded-full bg-slate-500 hover:bg-slate-600 text-white transition"
-            title="Logout"
-          >
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              fill="none"
-              viewBox="0 0 24 24"
-              strokeWidth="1.5"
-              stroke="currentColor"
-              className="h-5 w-5"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15m3 0 3-3m0 0-3-3m3 3H9"
-              />
-            </svg>
-          </button>
         </div>
+        <button
+          onClick={handleLogout}
+          className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 text-xs text-gray-500 hover:text-gray-800 hover:bg-gray-100 rounded-md transition-colors"
+          title="Logout"
+        >
+          <LogOut className="h-4 w-4" />
+          <span className="hidden sm:inline">Logout</span>
+        </button>
       </header>
 
-      {/* Configure Translation Card */}
-      <div className="px-6 pt-6">
-        <div className="bg-white rounded-xl shadow-md border border-gray-200 p-6">
-          <h2 className="text-base font-bold text-gray-800 mb-5">
-            Configure Translation
-          </h2>
-
-          <div className="flex flex-col lg:flex-row gap-6 lg:gap-10">
-            {/* Source Language */}
-            <div className="flex-1">
-              <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-                Source Language
-              </label>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => {
-                    if (!started) {
-                      setInputLang("hi");
-                      inputLangRef.current = "hi";
-                    }
-                  }}
-                  disabled={started}
-                  className={`flex-1 py-2.5 px-4 rounded-full border-2 text-sm font-medium transition-all duration-150 ${
-                    inputLang === "hi"
-                      ? "border-indigo-500 bg-indigo-50 text-indigo-700"
-                      : "border-gray-200 bg-white text-gray-600 hover:border-gray-300"
-                  } disabled:opacity-60 disabled:cursor-not-allowed`}
-                >
-                  Hindi → Tamil
-                </button>
-                <button
-                  onClick={() => {
-                    if (!started) {
-                      setInputLang("en");
-                      inputLangRef.current = "en";
-                    }
-                  }}
-                  disabled={started}
-                  className={`flex-1 py-2.5 px-4 rounded-full border-2 text-sm font-medium transition-all duration-150 ${
-                    inputLang === "en"
-                      ? "border-indigo-500 bg-indigo-50 text-indigo-700"
-                      : "border-gray-200 bg-white text-gray-600 hover:border-gray-300"
-                  } disabled:opacity-60 disabled:cursor-not-allowed`}
-                >
-                  English → Tamil
-                </button>
-              </div>
-            </div>
-
-            {/* Input Method */}
-            <div className="flex-1">
-              <label className="block text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2">
-                Input Method
-              </label>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => {
-                    if (!started) {
-                      setInputMethod("mic");
-                      setSelectedFile(null);
-                    }
-                  }}
-                  disabled={started}
-                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-full border-2 text-sm font-medium transition-all duration-150 ${
-                    inputMethod === "mic"
-                      ? "border-indigo-500 bg-indigo-50 text-indigo-700"
-                      : "border-gray-200 bg-white text-gray-600 hover:border-gray-300"
-                  } disabled:opacity-60 disabled:cursor-not-allowed`}
-                >
-                  <FaMicrophone className="h-3.5 w-3.5" />
-                  Microphone
-                </button>
-                <button
-                  onClick={() => {
-                    if (!started) setInputMethod("file");
-                  }}
-                  disabled={started}
-                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 px-4 rounded-full border-2 text-sm font-medium transition-all duration-150 ${
-                    inputMethod === "file"
-                      ? "border-indigo-500 bg-indigo-50 text-indigo-700"
-                      : "border-gray-200 bg-white text-gray-600 hover:border-gray-300"
-                  } disabled:opacity-60 disabled:cursor-not-allowed`}
-                >
-                  <FaFileUpload className="h-3.5 w-3.5" />
-                  Upload File
-                </button>
-              </div>
-            </div>
+      {/* Configuration */}
+      <div className="px-3 sm:px-5 pt-3 sm:pt-5">
+        <div className="bg-white border border-gray-200 rounded-lg">
+          <div className="px-3 sm:px-5 py-3 sm:py-4 border-b border-gray-100">
+            <h2 className="text-sm font-semibold text-gray-900">
+              Configuration
+            </h2>
           </div>
 
-          {/* File Upload Area */}
-          {inputMethod === "file" && !started && (
-            <div className="mt-5">
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                className="border-2 border-dashed border-gray-300 rounded-xl py-6 text-center cursor-pointer hover:border-indigo-400 hover:bg-indigo-50/30 transition-colors"
-              >
-                {selectedFile ? (
-                  <p className="text-sm text-gray-700 font-medium">
-                    {selectedFile.name}
-                  </p>
-                ) : (
-                  <p className="text-sm text-gray-400 italic">
-                    Click to select an audio file
-                  </p>
-                )}
+          <div className="p-3 sm:p-5">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
+              {/* Source Language */}
+              <div>
+                <label className="block text-xs font-medium text-gray-500 mb-2.5">
+                  Source Language
+                </label>
+                <div className="flex w-full rounded-lg border border-gray-200 p-1 bg-gray-50">
+                  <button
+                    onClick={() => {
+                      if (!started) {
+                        setInputLang("hi");
+                        inputLangRef.current = "hi";
+                      }
+                    }}
+                    disabled={started}
+                    className={`flex-1 px-2 sm:px-4 py-2 text-[11px] sm:text-xs font-medium rounded-md transition-all ${
+                      inputLang === "hi"
+                        ? "bg-white text-gray-900 shadow-sm"
+                        : "text-gray-500 hover:text-gray-700"
+                    } disabled:opacity-50 disabled:cursor-not-allowed`}
+                  >
+                    Hindi &rarr; Tamil
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (!started) {
+                        setInputLang("en");
+                        inputLangRef.current = "en";
+                      }
+                    }}
+                    disabled={started}
+                    className={`flex-1 px-2 sm:px-4 py-2 text-[11px] sm:text-xs font-medium rounded-md transition-all ${
+                      inputLang === "en"
+                        ? "bg-white text-gray-900 shadow-sm"
+                        : "text-gray-500 hover:text-gray-700"
+                    } disabled:opacity-50 disabled:cursor-not-allowed`}
+                  >
+                    English &rarr; Tamil
+                  </button>
+                </div>
               </div>
-              <input
-                type="file"
-                ref={fileInputRef}
-                onChange={handleFileChange}
-                accept="audio/*"
-                className="hidden"
-              />
-            </div>
-          )}
 
-          {/* Action Buttons */}
-          <div className="flex gap-4 mt-6">
-            <button
-              onClick={handleCancel}
-              className="flex-1 py-2.5 rounded-full border-2 border-gray-200 text-sm font-medium text-gray-600 hover:bg-gray-50 transition-colors"
-            >
-              Cancel
-            </button>
-            <button
-              onClick={startStreaming}
-              disabled={!canBeginStreaming}
-              className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-full text-sm font-semibold transition-all duration-150 ${
-                canBeginStreaming
-                  ? "bg-indigo-500 hover:bg-indigo-600 text-white shadow-md"
-                  : "bg-gray-200 text-gray-400 cursor-not-allowed"
-              }`}
-            >
-              <FaPlayCircle className="h-4 w-4" />
-              Begin Streaming
-            </button>
+              {/* Input Method */}
+              <div>
+                <label className="block text-xs font-medium text-gray-500 mb-2.5">
+                  Input Method
+                </label>
+                <div className="flex w-full rounded-lg border border-gray-200 p-1 bg-gray-50">
+                  <button
+                    onClick={() => {
+                      if (!started) {
+                        setInputMethod("mic");
+                        setSelectedFile(null);
+                      }
+                    }}
+                    disabled={started}
+                    className={`flex-1 flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 text-[11px] sm:text-xs font-medium rounded-md transition-all ${
+                      inputMethod === "mic"
+                        ? "bg-white text-gray-900 shadow-sm"
+                        : "text-gray-500 hover:text-gray-700"
+                    } disabled:opacity-50 disabled:cursor-not-allowed`}
+                  >
+                    <Mic className="h-3 sm:h-3.5 w-3 sm:w-3.5" />
+                    <span className="hidden sm:inline">Microphone</span>
+                    <span className="sm:hidden">Mic</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (!started) setInputMethod("file");
+                    }}
+                    disabled={started}
+                    className={`flex-1 flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-4 py-2 text-[11px] sm:text-xs font-medium rounded-md transition-all ${
+                      inputMethod === "file"
+                        ? "bg-white text-gray-900 shadow-sm"
+                        : "text-gray-500 hover:text-gray-700"
+                    } disabled:opacity-50 disabled:cursor-not-allowed`}
+                  >
+                    <Upload className="h-3 sm:h-3.5 w-3 sm:w-3.5" />
+                    <span className="hidden sm:inline">Upload File</span>
+                    <span className="sm:hidden">File</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* File Upload Area */}
+            {inputMethod === "file" && !started && (
+              <div className="mt-5">
+                <div
+                  onClick={() => fileInputRef.current?.click()}
+                  className="border border-dashed border-gray-300 rounded-lg py-8 text-center cursor-pointer hover:border-gray-400 hover:bg-gray-50 transition-colors"
+                >
+                  {selectedFile ? (
+                    <p className="text-xs text-gray-700 font-medium">
+                      {selectedFile.name}
+                    </p>
+                  ) : (
+                    <div className="flex flex-col items-center gap-1.5">
+                      <Upload className="h-5 w-5 text-gray-400" />
+                      <p className="text-xs text-gray-400">
+                        Click to select an audio file
+                      </p>
+                    </div>
+                  )}
+                </div>
+                <input
+                  type="file"
+                  ref={fileInputRef}
+                  onChange={handleFileChange}
+                  accept="audio/*"
+                  className="hidden"
+                />
+              </div>
+            )}
+
+            {/* Actions */}
+            <div className="flex items-center gap-2 sm:gap-3 mt-4 sm:mt-5 pt-3 sm:pt-4 border-t border-gray-100">
+              <button
+                onClick={handleCancel}
+                className="flex-1 sm:flex-none px-3 sm:px-4 py-2 text-xs font-medium text-gray-600 hover:text-gray-900 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={startStreaming}
+                disabled={!canBeginStreaming}
+                className={`flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-4 sm:px-5 py-2 rounded-lg text-xs font-semibold transition-all ${
+                  canBeginStreaming
+                    ? "bg-gray-900 text-white hover:bg-gray-800"
+                    : "bg-gray-100 text-gray-400 cursor-not-allowed"
+                }`}
+              >
+                <Play className="h-3.5 w-3.5" />
+                Begin Streaming
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* Log Tabs + Table */}
-      <div className="px-6 pt-6 pb-24">
-        {/* Tabs */}
-        <div className="flex border-b border-gray-200">
-          <button
-            onClick={() => setActiveLogTab("hi")}
-            className={`px-5 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
-              activeLogTab === "hi"
-                ? "border-indigo-500 text-indigo-600"
-                : "border-transparent text-gray-500 hover:text-gray-700"
-            }`}
-          >
-            Hindi Logs
-            <span
-              className={`ml-2 text-xs font-bold px-1.5 py-0.5 rounded-full ${
+      {/* Translation Logs */}
+      <div className="px-3 sm:px-5 pt-3 sm:pt-5 pb-24">
+        {/* Tab bar + download */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 mb-3">
+          <div className="inline-flex rounded-lg border border-gray-200 p-1 bg-gray-50">
+            <button
+              onClick={() => setActiveLogTab("hi")}
+              className={`px-3 sm:px-4 py-1.5 text-xs font-medium rounded-md transition-all ${
                 activeLogTab === "hi"
-                  ? "bg-indigo-100 text-indigo-600"
-                  : "bg-gray-100 text-gray-500"
+                  ? "bg-white text-gray-900 shadow-sm"
+                  : "text-gray-500 hover:text-gray-700"
               }`}
             >
-              {hindiLogs.length}
-            </span>
-          </button>
-          <button
-            onClick={() => setActiveLogTab("en")}
-            className={`px-5 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
-              activeLogTab === "en"
-                ? "border-indigo-500 text-indigo-600"
-                : "border-transparent text-gray-500 hover:text-gray-700"
-            }`}
-          >
-            English Logs
-            <span
-              className={`ml-2 text-xs font-bold px-1.5 py-0.5 rounded-full ${
+              Hindi
+              <span className="ml-1.5 font-mono text-[10px] opacity-60 tabular-nums">
+                {hindiLogs.length}
+              </span>
+            </button>
+            <button
+              onClick={() => setActiveLogTab("en")}
+              className={`px-3 sm:px-4 py-1.5 text-xs font-medium rounded-md transition-all ${
                 activeLogTab === "en"
-                  ? "bg-indigo-100 text-indigo-600"
-                  : "bg-gray-100 text-gray-500"
+                  ? "bg-white text-gray-900 shadow-sm"
+                  : "text-gray-500 hover:text-gray-700"
               }`}
             >
-              {englishLogs.length}
-            </span>
-          </button>
+              English
+              <span className="ml-1.5 font-mono text-[10px] opacity-60 tabular-nums">
+                {englishLogs.length}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <button
+              onClick={() => downloadCSV("hi")}
+              disabled={hindiLogs.length === 0}
+              className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium text-gray-600 hover:text-gray-900 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-600"
+              title="Download Hindi logs as CSV"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Hindi CSV</span>
+              <span className="sm:hidden">Hindi</span>
+            </button>
+            <button
+              onClick={() => downloadCSV("en")}
+              disabled={englishLogs.length === 0}
+              className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium text-gray-600 hover:text-gray-900 border border-gray-200 rounded-lg hover:bg-gray-50 transition-colors disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-600"
+              title="Download English logs as CSV"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">English CSV</span>
+              <span className="sm:hidden">English</span>
+            </button>
+          </div>
         </div>
 
-        {/* Logs Table */}
-        <div className="bg-white rounded-b-xl shadow-md border border-t-0 border-gray-200 overflow-hidden">
-          <div className="overflow-auto max-h-[calc(100vh-420px)]">
-            <table className="w-full text-sm">
-              <thead className="sticky top-0 bg-gray-50 z-10">
-                <tr className="text-left text-gray-600 text-xs uppercase tracking-wider">
-                  <th className="px-4 py-3 w-10">#</th>
-                  <th className="px-4 py-3 w-24">Time</th>
-                  <th className="px-4 py-3">
-                    Transcription ({LANG_LABELS[activeLogTab] || activeLogTab})
+        {/* Table */}
+        <div className="border border-gray-200 rounded-lg bg-white overflow-hidden">
+          <div className="overflow-auto max-h-[calc(100vh-400px)]">
+            <table className="w-full text-[11px] sm:text-xs">
+              <thead className="sticky top-0 bg-gray-50/95 backdrop-blur-sm z-10 border-b border-gray-200">
+                <tr>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-left font-medium text-gray-500 w-8 sm:w-10">
+                    #
                   </th>
-                  <th className="px-4 py-3">Translation (Tamil)</th>
-                  <th className="px-4 py-3 w-32 text-center">Audio Duration</th>
-                  <th className="px-4 py-3 w-32 text-center">Response Time</th>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-left font-medium text-gray-500 w-20 sm:w-28">
+                    Time
+                  </th>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-left font-medium text-gray-500">
+                    <span className="hidden sm:inline">
+                      Transcription ({LANG_LABELS[activeLogTab]})
+                    </span>
+                    <span className="sm:hidden">Trans.</span>
+                  </th>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-left font-medium text-gray-500 hidden md:table-cell">
+                    Translation (Tamil)
+                  </th>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-right font-medium text-gray-500 w-16 sm:w-28 hidden lg:table-cell">
+                    Duration
+                  </th>
+                  <th className="px-2 sm:px-3 py-2 sm:py-2.5 text-right font-medium text-gray-500 w-16 sm:w-28">
+                    <span className="hidden sm:inline">Latency</span>
+                    <span className="sm:hidden">Time</span>
+                  </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-gray-100">
+              <tbody className="divide-y divide-gray-50">
                 {activeLogs.length === 0 ? (
                   <tr>
                     <td
                       colSpan={6}
-                      className="px-4 py-16 text-center text-gray-400"
+                      className="px-3 py-12 sm:py-20 text-center text-gray-400"
                     >
                       <div className="flex flex-col items-center gap-2">
-                        <FaMicrophone className="h-8 w-8 text-gray-300" />
-                        <p>
-                          No {LANG_LABELS[activeLogTab]} logs yet. Start
-                          streaming to see results.
+                        <AudioLines className="h-6 sm:h-8 w-6 sm:w-8 text-gray-200" />
+                        <p className="text-[11px] sm:text-xs">
+                          No {LANG_LABELS[activeLogTab]} logs yet.
+                          <br />
+                          <span className="text-gray-300">
+                            Start streaming to see results here.
+                          </span>
                         </p>
                       </div>
                     </td>
@@ -680,58 +772,63 @@ const Dashboard = () => {
                   activeLogs.map((log, index) => (
                     <tr
                       key={log.id}
-                      className={`transition-colors ${
+                      className={`${
                         log.isPauseEvent
-                          ? "bg-amber-50/80"
-                          : "hover:bg-blue-50/50"
+                          ? "bg-amber-50/60"
+                          : "hover:bg-gray-50/80"
                       }`}
                     >
-                      <td className="px-4 py-3 text-gray-400 font-mono text-xs">
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5 text-gray-400 font-mono tabular-nums text-[10px] sm:text-xs">
                         {activeLogs.length - index}
                       </td>
-                      <td className="px-4 py-3 text-gray-500 font-mono text-xs whitespace-nowrap">
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5 text-gray-500 font-mono tabular-nums whitespace-nowrap text-[10px] sm:text-xs">
                         {log.time}
                       </td>
-                      <td className="px-4 py-3 font-medium">
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5">
                         {log.isPauseEvent ? (
-                          <span className="inline-flex items-center gap-1.5 text-amber-700 italic text-xs">
+                          <span className="inline-flex items-center gap-1 sm:gap-1.5 text-amber-700 italic text-[10px] sm:text-[11px]">
                             {log.transcription.includes("Paused") ? (
-                              <FaMicrophoneSlash className="h-3 w-3" />
+                              <MicOff className="h-2.5 sm:h-3 w-2.5 sm:w-3" />
                             ) : (
-                              <FaMicrophone className="h-3 w-3" />
+                              <Mic className="h-2.5 sm:h-3 w-2.5 sm:w-3" />
                             )}
-                            {log.transcription}
+                            <span className="hidden sm:inline">
+                              {log.transcription}
+                            </span>
+                            <span className="sm:hidden">
+                              {log.transcription.includes("Paused")
+                                ? "Paused"
+                                : "Resumed"}
+                            </span>
                           </span>
                         ) : (
-                          <span className="text-gray-800">
+                          <span className="text-gray-800 line-clamp-2 sm:line-clamp-none">
                             {log.transcription || (
-                              <span className="text-gray-300 italic">—</span>
+                              <span className="text-gray-300">—</span>
                             )}
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-gray-800">
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5 text-gray-800 hidden md:table-cell">
                         {log.isPauseEvent ? (
-                          <span className="text-gray-300 italic">—</span>
+                          <span className="text-gray-300">—</span>
                         ) : (
                           log.translation || (
-                            <span className="text-gray-300 italic">—</span>
+                            <span className="text-gray-300">—</span>
                           )
                         )}
                       </td>
-                      <td className="px-4 py-3 text-center">
-                        <span className="inline-block bg-blue-100 text-blue-700 text-xs font-semibold px-2 py-0.5 rounded-full">
-                          {log.chunkDuration}
-                        </span>
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5 text-right font-mono tabular-nums text-gray-500 text-[10px] sm:text-xs hidden lg:table-cell">
+                        {log.chunkDuration}
                       </td>
-                      <td className="px-4 py-3 text-center">
+                      <td className="px-2 sm:px-3 py-2 sm:py-2.5 text-right">
                         <span
-                          className={`inline-block text-xs font-semibold px-2 py-0.5 rounded-full ${
+                          className={`font-mono tabular-nums text-[10px] sm:text-xs ${
                             parseFloat(log.processingTime) > 10
-                              ? "bg-red-100 text-red-700"
+                              ? "text-red-600"
                               : parseFloat(log.processingTime) > 5
-                              ? "bg-yellow-100 text-yellow-700"
-                              : "bg-green-100 text-green-700"
+                              ? "text-amber-600"
+                              : "text-gray-500"
                           }`}
                         >
                           {log.processingTime}
@@ -748,24 +845,24 @@ const Dashboard = () => {
 
       {/* Floating Mic Pause Button */}
       {started && inputMethod === "mic" && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50">
+        <div className="fixed bottom-4 sm:bottom-6 left-1/2 -translate-x-1/2 z-50">
           <button
             onClick={toggleMicPause}
-            className={`flex items-center gap-2 px-6 py-3 rounded-full shadow-lg text-white text-sm font-semibold transition-all duration-200 ${
+            className={`flex items-center gap-1.5 sm:gap-2 px-4 sm:px-5 py-2 sm:py-2.5 rounded-lg shadow-lg text-white text-[11px] sm:text-xs font-semibold transition-all ${
               micPaused
-                ? "bg-green-600 hover:bg-green-700"
+                ? "bg-emerald-600 hover:bg-emerald-700"
                 : "bg-amber-500 hover:bg-amber-600"
             }`}
             title={micPaused ? "Resume Microphone" : "Pause Microphone"}
           >
             {micPaused ? (
               <>
-                <FaMicrophone className="h-5 w-5" />
+                <Mic className="h-3.5 sm:h-4 w-3.5 sm:w-4" />
                 <span>Resume Mic</span>
               </>
             ) : (
               <>
-                <FaMicrophoneSlash className="h-5 w-5" />
+                <MicOff className="h-3.5 sm:h-4 w-3.5 sm:w-4" />
                 <span>Pause Mic</span>
               </>
             )}
