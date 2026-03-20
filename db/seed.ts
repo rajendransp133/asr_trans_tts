@@ -1,5 +1,12 @@
 import { config } from "dotenv";
-config({ path: ".env.local" });
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const packageRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  ".."
+);
+config({ path: path.join(packageRoot, ".env.local") });
 import sequelize from "./config/database";
 import seeder from "./seeders/001-seed-admin";
 
@@ -20,7 +27,6 @@ async function seed() {
 
     if (count == 0) {
       await seeder.up(queryInterface);
-      
     } else {
       console.log("Admin user already exists, skipping seeder.");
     }

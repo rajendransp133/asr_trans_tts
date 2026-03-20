@@ -1,8 +1,11 @@
+import { config } from "dotenv";
 import { Sequelize } from "sequelize";
+
+config({ path: ".env.local" });
 
 const dbName = process.env.DB_NAME || "asrtts";
 const dbUser = process.env.DB_USER || "postgres";
-const dbPassword = process.env.DB_PASSWORD || "";
+const dbPassword = String(process.env.DB_PASSWORD || "");
 const dbHost = process.env.DB_HOST || "localhost";
 const dbPort = parseInt(process.env.DB_PORT || "5432", 10);
 const dbSsl = process.env.DB_SSL === "true";
